@@ -10,11 +10,12 @@ import (
 // Options apply only to construction so derived masks and sequence state
 // cannot be invalidated by reconfiguring a live Node.
 type config struct {
-	epoch      time.Time
-	nodeBits   uint8
-	node       uint64
-	nodeSet    bool
-	globalFlag bool
+	epoch              time.Time
+	nodeBits           uint8
+	node               uint64
+	nodeSet            bool
+	globalFlag         bool
+	maxVibrationOffset *uint64
 }
 
 // Option configures a new Node.
@@ -60,6 +61,13 @@ func WithNodeBits(bits uint8) Option {
 	return optionFunc(func(c *config) { c.nodeBits = bits })
 }
 
+// WithMaxVibrationOffset cycles the starting sequence from 0 through max,
+// inclusive, once per active millisecond. Zero disables rotation. The default
+// is 1023 or the largest sequence value, whichever is smaller.
+func WithMaxVibrationOffset(max uint64) Option {
+	return optionFunc(func(c *config) { c.maxVibrationOffset = &max })
+}
+
 func SkipOption() Option { return optionFunc(func(*config) {}) }
 
 // Retain the original fluent builder for users of NewOptions.
@@ -79,6 +87,10 @@ func (o *options) GlobalFlag(v bool) *options { return o.Append(WithGlobalFlag(v
 func (o *options) Node(v uint64) *options     { return o.Append(WithNode(v)) }
 func (o *options) NodeBits(v uint8) *options  { return o.Append(WithNodeBits(v)) }
 
+func (o *options) MaxVibrationOffset(max uint64) *options {
+	return o.Append(WithMaxVibrationOffset(max))
+}
+
 func WithOptions(o *options) Option {
 	if o == nil {
 		return SkipOption()
@@ -92,7 +104,7 @@ func PrintOptions(packageName string) {
 		packageName += "."
 	}
 	fmt.Printf("opts := []%sOption{ \n", packageName)
-	for _, name := range []string{"WithEpoch", "WithGlobalFlag", "WithNode", "WithNodeBits"} {
+	for _, name := range []string{"WithEpoch", "WithGlobalFlag", "WithNode", "WithNodeBits", "WithMaxVibrationOffset"} {
 		fmt.Printf("\t%s%s(),\n", packageName, name)
 	}
 	fmt.Println("}")

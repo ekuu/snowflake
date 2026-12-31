@@ -12,7 +12,7 @@ import (
 
 const nodeIDEnv = "SNOWFLAKE_NODE_ID"
 
-// InvalidID is reserved. A valid ID always has a non-zero sequence.
+// InvalidID reserves the all-zero ID. A zero sequence alone is valid.
 const InvalidID ID = 0
 
 // ErrTimestampOverflow means the logical clock has exhausted the 41-bit timestamp.
@@ -21,15 +21,17 @@ var ErrTimestampOverflow = errors.New("snowflake: timestamp exceeds 41 bits")
 // Node is an in-memory generator safe for concurrent use. Never copy a Node.
 // Each active generator must have its own node number within its namespace.
 type Node struct {
-	layout  Layout
-	prefix  uint64
-	stepMax uint64
-	start   time.Time
-	initErr error // only set on an invalid DefaultNode
+	layout             Layout
+	prefix             uint64
+	capacity           uint64
+	maxVibrationOffset uint64
+	start              time.Time
+	initErr            error // only set on an invalid DefaultNode
 
 	mu         sync.Mutex
 	lastMillis int64
-	step       uint64
+	nextStep   uint64
+	nextOffset uint64
 }
 
 // New validates the configuration once. WithNode takes precedence over
@@ -64,11 +66,21 @@ func New(opts ...Option) (*Node, error) {
 	if elapsed.Milliseconds() > maxTimestamp {
 		return nil, ErrTimestampOverflow
 	}
+	capacity := uint64(1) << layout.stepBits
+	maxOffset := min(uint64(1023), capacity-1)
+	if c.maxVibrationOffset != nil {
+		maxOffset = *c.maxVibrationOffset
+		if maxOffset >= capacity {
+			return nil, fmt.Errorf("snowflake: vibration offset %d exceeds maximum %d", maxOffset, capacity-1)
+		}
+	}
 	n := &Node{
-		layout:  layout,
-		prefix:  c.node << layout.stepBits,
-		stepMax: calcMax(layout.stepBits),
-		start:   now.Add(-elapsed),
+		layout:             layout,
+		prefix:             c.node << layout.stepBits,
+		capacity:           capacity,
+		maxVibrationOffset: maxOffset,
+		start:              now.Add(-elapsed),
+		lastMillis:         -1,
 	}
 	if c.globalFlag {
 		n.prefix |= 1 << globalFlagShift
@@ -92,7 +104,7 @@ func (n *Node) StepBits() uint8 { return n.layout.stepBits }
 // Gen returns the next ID, waiting for a new millisecond if needed.
 // It returns InvalidID for an uninitialized node or an exhausted timestamp.
 func (n *Node) Gen() ID {
-	if n == nil || n.stepMax == 0 {
+	if n == nil || n.capacity == 0 {
 		return InvalidID
 	}
 	return n.next(1)
@@ -107,8 +119,8 @@ func (n *Node) Alloc(count uint64) (ID, error) {
 	if n.initErr != nil {
 		return InvalidID, n.initErr
 	}
-	if count == 0 || count > n.stepMax {
-		return InvalidID, fmt.Errorf("snowflake: allocation size must be between 1 and %d, got %d", n.stepMax, count)
+	if count == 0 || count > n.capacity {
+		return InvalidID, fmt.Errorf("snowflake: allocation size must be between 1 and %d, got %d", n.capacity, count)
 	}
 	id := n.next(count)
 	if id == InvalidID {
@@ -158,16 +170,32 @@ func (n *Node) tryAlloc(count uint64, elapsed time.Duration) (ID, time.Duration)
 		return InvalidID, 0
 	}
 	if now > n.lastMillis {
-		n.lastMillis, n.step = now, 0
+		// Only the first allocation may lower the starting offset to fit a
+		// whole batch. Later allocations must follow the previous endpoint.
+		start := min(n.nextOffset, n.capacity-count)
+		if now == 0 && n.prefix == 0 {
+			// Skip the only sequence that would encode InvalidID. A full
+			// batch must wait without advancing the rotation.
+			if count == n.capacity {
+				return InvalidID, time.Millisecond - elapsed
+			}
+			start = 1
+		}
+		n.lastMillis, n.nextStep = now, start
+		if n.nextOffset == n.maxVibrationOffset {
+			n.nextOffset = 0
+		} else {
+			n.nextOffset++
+		}
 	}
-	if n.step+count > n.stepMax {
+	if n.nextStep+count > n.capacity {
 		if n.lastMillis == maxTimestamp {
 			return InvalidID, 0
 		}
 		return InvalidID, time.Duration(n.lastMillis+1)*time.Millisecond - elapsed
 	}
-	n.step += count
-	return ID(uint64(n.lastMillis)<<timeShift | n.prefix | n.step), 0
+	n.nextStep += count
+	return ID(uint64(n.lastMillis)<<timeShift | n.prefix | (n.nextStep - 1)), 0
 }
 
 // DefaultNode is configured once at package initialization. If the environment

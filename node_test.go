@@ -70,7 +70,7 @@ func TestSingleIDAPI(t *testing.T) {
 }
 
 func TestSequenceAndRollback(t *testing.T) {
-	n := MustNew(WithNode(1), WithGlobalFlag(true), WithNodeBits(19)) // 3 IDs per ms
+	n := MustNew(WithNode(1), WithGlobalFlag(true), WithNodeBits(19)) // 4 IDs per ms
 	// Elapsed time is supplied explicitly so the test doesn't depend on scheduler timing.
 	for _, tc := range []struct {
 		elapsed   time.Duration
@@ -79,13 +79,13 @@ func TestSequenceAndRollback(t *testing.T) {
 		step      uint64
 		wait      time.Duration
 	}{
-		{10 * time.Millisecond, 1, 10, 1, 0},
-		{8 * time.Millisecond, 1, 10, 2, 0},
-		{10*time.Millisecond + 750*time.Microsecond, 2, 0, 0, 250 * time.Microsecond},
-		{10*time.Millisecond + 800*time.Microsecond, 1, 10, 3, 0},
+		{10 * time.Millisecond, 1, 10, 0, 0},
+		{8 * time.Millisecond, 1, 10, 1, 0},
+		{10*time.Millisecond + 750*time.Microsecond, 3, 0, 0, 250 * time.Microsecond},
+		{10*time.Millisecond + 800*time.Microsecond, 2, 10, 3, 0},
 		{9 * time.Millisecond, 1, 0, 0, 2 * time.Millisecond},
 		{11 * time.Millisecond, 3, 11, 3, 0},
-		{20 * time.Millisecond, 1, 20, 1, 0},
+		{20 * time.Millisecond, 1, 20, 2, 0},
 	} {
 		id, wait := n.tryAlloc(tc.count, tc.elapsed)
 		if wait != tc.wait || id.Timestamp() != tc.timestamp || id.Step(n) != tc.step {
@@ -98,11 +98,97 @@ func TestSequenceAndRollback(t *testing.T) {
 }
 
 func TestGenWaitsForNextMillisecond(t *testing.T) {
-	n := MustNew(WithNode(1), WithNodeBits(20)) // only one ID per millisecond
-	first := n.Gen()
+	n := MustNew(WithNode(1), WithNodeBits(20)) // two IDs per millisecond
+	first := n.MustAlloc(2)
 	next := n.Gen()
 	if next.Timestamp() <= first.Timestamp() || next.Timestamp() > time.Since(n.start).Milliseconds() || next.Step(n) != 1 {
 		t.Fatalf("first=%d next=%d", first, next)
+	}
+}
+
+func TestOffsetRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		option Option
+		period int
+	}{
+		{"default", SkipOption(), 1024},
+		{"disabled", WithMaxVibrationOffset(0), 1},
+		{"inclusive", WithOptions(NewOptions().MaxVibrationOffset(2)), 3},
+		{"small layout", WithNodeBits(20), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := MustNew(WithNode(1), tc.option)
+			var prev ID
+			for i := 0; i < 2*tc.period+1; i++ {
+				// Idle milliseconds must not advance the rotation.
+				id, wait := n.tryAlloc(1, time.Duration(10*i)*time.Millisecond)
+				if wait != 0 || id <= prev || id.Step(n) != uint64(i%tc.period) {
+					t.Fatalf("tick %d: got %d, step=%d wait=%v", i, id, id.Step(n), wait)
+				}
+				prev = id
+			}
+		})
+	}
+	for _, max := range []uint64{4, ^uint64(0)} {
+		if _, err := New(WithNode(0), WithMaxVibrationOffset(max), WithNodeBits(19)); err == nil {
+			t.Fatalf("accepted max offset %d for a 2-bit sequence", max)
+		}
+	}
+}
+
+func TestOffsetDistribution(t *testing.T) {
+	n := MustNew(WithNode(1), WithMaxVibrationOffset(7))
+	var buckets [8]int
+	for i := 1; i <= 10000; i++ {
+		id, wait := n.tryAlloc(1, time.Duration(i)*time.Millisecond)
+		if wait != 0 || id == InvalidID {
+			t.Fatal("failed to issue ID")
+		}
+		buckets[id%8]++
+	}
+	for _, num := range buckets {
+		if num != 1250 {
+			t.Fatalf("unexpected distribution %v", buckets)
+		}
+	}
+}
+
+func TestZeroSequence(t *testing.T) {
+	// At the epoch, a nonzero node or global flag makes sequence 0 valid.
+	for _, opts := range [][]Option{{WithNode(1)}, {WithNode(0), WithGlobalFlag(true)}} {
+		n := MustNew(opts...)
+		id, wait := n.tryAlloc(1, 0)
+		if id == InvalidID || wait != 0 || id.Step(n) != 0 || n.Layout().Parse(id).Sequence != 0 {
+			t.Fatalf("lost sequence zero: id=%d wait=%v", id, wait)
+		}
+	}
+	n := MustNew(WithNode(0), WithNodeBits(19))
+	end, wait := n.tryAlloc(3, 0)
+	if wait != 0 || end != 3 {
+		t.Fatalf("expected range [1,3], got end=%d wait=%v", end, wait)
+	}
+	// A full batch at timestamp 0 must wait and leave the first offset unused.
+	n = MustNew(WithNode(0), WithNodeBits(19))
+	if id, wait := n.tryAlloc(4, 250*time.Microsecond); id != InvalidID || wait != 750*time.Microsecond {
+		t.Fatalf("all-zero ID in range: %d wait=%v", id, wait)
+	}
+	if id, wait := n.tryAlloc(1, time.Millisecond); wait != 0 || id == InvalidID || id.Step(n) != 0 {
+		t.Fatalf("first nonzero timestamp: %d wait=%v", id, wait)
+	}
+}
+
+func TestBatchOffset(t *testing.T) {
+	n := MustNew(WithNode(1), WithNodeBits(19), WithMaxVibrationOffset(3))
+	// Capacity 4. Clamping the actual start must not alter the rotation.
+	for i, tc := range []struct{ count, first, last uint64 }{
+		{1, 0, 0}, {4, 0, 3}, {3, 1, 3}, {1, 3, 3}, {2, 0, 1},
+	} {
+		end, wait := n.tryAlloc(tc.count, time.Duration(i+1)*time.Millisecond)
+		start := end - ID(tc.count-1)
+		if wait != 0 || start.Step(n) != tc.first || end.Step(n) != tc.last || start.Timestamp() != end.Timestamp() {
+			t.Fatalf("tick %d: batch=%d got [%d,%d], wait=%v", i, tc.count, start.Step(n), end.Step(n), wait)
+		}
 	}
 }
 
@@ -111,24 +197,24 @@ func TestAllocRange(t *testing.T) {
 	if r, err := n.AllocRange(0); err == nil || r != (Range{}) {
 		t.Fatal("accepted zero range")
 	}
-	for _, count := range []uint64{0, 32768, ^uint64(0)} {
+	for _, count := range []uint64{0, 32769, ^uint64(0)} {
 		if _, err := n.Alloc(count); err == nil {
 			t.Fatalf("allowed count=%d", count)
 		}
 	}
 	first := n.Gen()
-	r, err := n.AllocRange(32767)
-	if err != nil || r.Start <= first || r.End-r.Start != 32766 || r.Start.Timestamp() != r.End.Timestamp() || r.Start.Step(n) != 1 || r.End.Step(n) != 32767 {
+	r, err := n.AllocRange(32768)
+	if err != nil || r.Start <= first || r.End-r.Start != 32767 || r.Start.Timestamp() != r.End.Timestamp() || r.Start.Step(n) != 0 || r.End.Step(n) != 32767 {
 		t.Fatalf("invalid range %+v after %d: %v", r, first, err)
 	}
-	if id := n.MustAlloc(32767); id.Step(n) != 32767 || id <= r.End {
+	if id := n.MustAlloc(32768); id.Step(n) != 32767 || id <= r.End {
 		t.Fatalf("invalid upper endpoint %d", id)
 	}
 }
 
 func TestTimestampLimit(t *testing.T) {
 	n := MustNew(WithNode(63), WithGlobalFlag(true))
-	id, wait := n.tryAlloc(32767, time.Duration(maxTimestamp)*time.Millisecond)
+	id, wait := n.tryAlloc(32768, time.Duration(maxTimestamp)*time.Millisecond)
 	if wait != 0 || id != 1<<63-1 {
 		t.Fatalf("last valid ID %d, wait %v", id, wait)
 	}
