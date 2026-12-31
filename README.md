@@ -1,20 +1,20 @@
 # snowflake
 
-用 Go 生成按时间排序的 64 位 ID。支持单个发号、批量分配连续区间和离线解析。使用 Go 1.21 或更高版本，无第三方依赖。
+纯内存的 Go Snowflake 发号器，支持单个发号、批量分配连续区间和离线解析。需要 Go 1.21 或更高版本，无第三方依赖。
 
-同一个 `*Node` 可以被多个 goroutine 并发调用。ID 按该节点的分配顺序严格递增，跨节点不保证全局顺序。需要在进程重启或时钟回拨后继续使用同一个节点号时，请启用持久化。
+同一个 `*Node` 支持并发调用。有效 ID 按该节点的分配顺序严格递增。不同节点之间没有全局顺序，**进程重启后不会恢复之前的发号状态**。
 
 ## 安装
 
-在使用方的 Go 模块目录中执行以下命令。修复分支合入默认分支前，`@latest` 可能仍指向旧版。
+在项目的 Go 模块目录中执行以下命令，安装 `master` 分支上的最新代码。`v0.0.1` 尚未提供下文使用的 `AllocRange` 和 `NewLayout` 接口。
 
 ```sh
-go get github.com/ekuu/snowflake@codex/snowflake-uniqueness
+go get github.com/ekuu/snowflake@master
 ```
 
 ## 快速开始
 
-下面的程序用节点 3 生成一个 ID，再一次性分配三个连续 ID。将代码保存为 `main.go`，执行 `go run .`。再次运行时保留当前目录中的 `node-3.time` 和 `node-3.time.lock`。
+将下面的程序保存为 `main.go`，运行 `go run .`。先用 `New` 校验节点配置，再用 `id := n.Gen()` 获取单个 ID。
 
 ```go
 package main
@@ -25,45 +25,31 @@ import (
 	"time"
 
 	"github.com/ekuu/snowflake"
-	"github.com/ekuu/snowflake/storage/file"
 )
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func run() error {
-	store, err := file.NewStorage("node-3.time")
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-
 	n, err := snowflake.New(
 		snowflake.WithNode(3),
 		snowflake.WithEpoch(time.Date(2019, 1, 1, 0, 0, 0, 0, time.UTC)),
-		snowflake.WithStorage(store),
 	)
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
 
-	id, err := n.Gen()
-	if err != nil {
-		return err
+	id := n.Gen()
+	if id == snowflake.InvalidID {
+		log.Print("节点已无法生成有效 ID")
+		return
 	}
 	fmt.Println(id, id.Time(n), id.Node(n), id.Step(n))
 
 	batch, err := n.AllocRange(3)
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
 	for current := batch.Start; current <= batch.End; current++ {
 		fmt.Println(current)
 	}
-	return nil
 }
 ```
 
@@ -73,13 +59,13 @@ func run() error {
 
 | 调用 | 返回值 | 适用场景 |
 | --- | --- | --- |
-| `n.Gen()` | `(ID, error)` | 生成一个 ID |
-| `n.Alloc(count)` | `(ID, error)` | 只需要这一批的最后一个 ID |
+| `n.Gen()` | `ID` | 获取单个 ID，不返回错误，也不会 panic |
+| `n.Alloc(count)` | `(ID, error)` | 需要一批连续 ID 的末值，或通过 `Alloc(1)` 获取具体错误 |
 | `n.AllocRange(count)` | `(Range, error)` | 直接使用包含首尾的 `Start` 和 `End` |
 
-同一批 ID 连续且位于同一逻辑毫秒内。若本毫秒只剩两个序列号，而调用方申请三个，整批会从下一逻辑毫秒的序列号 1 开始。**不同批次之间可能有空号。** 数量为 0 或超过单批上限时，调用返回错误。
+**`snowflake.InvalidID` 的值为 0，不能作为业务 ID 使用。** 41 位时间戳耗尽或节点未正确初始化时，`Gen()` 返回这个值。有效序列号从 1 开始。批量接口在时间戳耗尽时返回 `ErrTimestampOverflow`，申请数量为 0 或超出单批上限时也会返回错误。
 
-包级 `snowflake.Gen()`、`Alloc()` 和 `AllocRange()` 使用未启用持久化的 `DefaultNode`。`MustNew`、`MustGen` 和 `MustAlloc` 遇错会 panic。需要处理配置或存储故障时，请使用返回 `error` 的接口。
+包级 `snowflake.Gen()` 同样只返回 `ID`。它与包级 `Alloc`、`AllocRange` 共享 `DefaultNode`。默认节点的环境变量无效时，`Gen()` 返回 `InvalidID`，`Alloc(1)` 返回配置错误。建议应用启动时用 `New` 显式校验配置。保留的 `MustNew`、`MustGen` 和 `MustAlloc` 方法仍会在出错时 panic。
 
 ## ID 布局与节点配置
 
@@ -104,11 +90,11 @@ func run() error {
 
 - **节点号**按 `WithNode`、环境变量 `SNOWFLAKE_NODE_ID`、默认值 0 的顺序确定。显式传入 `WithNode(0)` 也会覆盖环境变量。
 - **纪元**默认为本地时间 2019-01-01 零点。跨时区的新部署建议像示例一样显式指定 UTC。已有部署应沿用原纪元对应的绝对时刻。
-- **多实例部署**需要统一纪元和节点位宽，并为每个活跃实例分配独占节点号。全局标记只区分两组 ID，不会自动分配或续租节点号。跨主机复用节点号时需保证旧实例已停写，并移交对应的持久化状态。
+- **多实例部署**需要统一纪元和节点位宽，并为每个活跃实例分配独占节点号。全局标记只区分两组 ID，不会自动分配或续租节点号。节点号的分配与复用由调用方负责。
 
 ## 离线解析与编码
 
-ID 本身不记录纪元或节点位宽。已持有发号器时，可以调用 `n.Layout().Parse(id)`。离线解析历史数据时，使用生成时的配置构造 `Layout` 即可，无需打开状态文件。
+ID 本身不记录纪元或节点位宽。已持有发号器时，可以调用 `n.Layout().Parse(id)`。离线解析历史数据时，使用生成时的配置构造 `Layout` 即可。
 
 ```go
 package main
@@ -143,33 +129,19 @@ func main() {
 
 `Base32()` 和 `Base32Lower()` 使用无填充的 Base32hex。通过 JSON 将 ID 传给 JavaScript 时，建议发送 `id.String()` 的十进制字符串，避免大整数精度损失。
 
-## 持久化与恢复
+## 时钟、并发与重启
 
-启用 `WithStorage` 后，节点在首次发号时先持久化一段逻辑时间的上界。每段预留 100 个毫秒，接近 41 位时间上限时缩短。超出预留区间前必须成功写入新上界。保存失败时本次请求不返回 ID，也不推进序列号。
+初始化时，发号器用当前时间确定相对纪元的偏移。后续调用使用 Go 的单调时钟计算经过的时间，系统时间回拨不会让已运行的节点重新发放较早的 ID。
 
-例如，节点从相对时间 1000 ms 开始发号并保存上界 1099 ms。如果进程在 1005 ms 退出，重启时系统时钟回拨到了 998 ms，新节点就从 1100 ms 开始。如果重启时已经到 1200 ms，则直接从 1200 ms 开始。未用完的区间会被跳过。
+单个和批量请求共享序列号。每批 ID 必须连续且属于同一毫秒。若当前毫秒只剩两个序列号，而请求需要三个，调用会释放锁并等待下一毫秒。其他小请求仍能使用剩余序列号。不同批次之间可能有空号。
 
-运行中时钟回拨时，节点沿用已有逻辑时间。序列号耗尽时会借用下一毫秒。因此，短时间内频繁重启或大量发号可能使 ID 中的时间领先于系统时间。请单独记录需要精确审计的业务事件时间。
-
-### 文件存储与异常处理
-
-`file.NewStorage(path)` 在 Windows、Linux、macOS、DragonFly BSD、FreeBSD、NetBSD 和 OpenBSD 上支持文件排他锁。它将十进制上界写入同目录临时文件，同步后替换原文件。新文件从 0 初始化。
-
-每份存储只交给一个活跃的 `Node`，停止发号后调用 `Close()`。状态文件应放在重启后仍可访问的持久卷，进程需要有同目录创建和替换文件的权限。自定义 `Storage` 的 `Get` 应返回已预留的最大相对毫秒值，`Save` 成功返回前应保证上界已持久化。
-
-| 现象 | 处理方式 |
-| --- | --- |
-| 无法锁定状态文件 | 检查是否有旧进程仍持有锁。不要手动删除 `.lock` 文件 |
-| 已有文件为空、损坏或丢失 | 停止发号并核对历史 ID。无法确认可靠上界时，改用从未使用过的节点号 |
-| 保存上界失败 | 排查磁盘空间、权限和文件系统故障，恢复后重试。不要绕过存储继续发号 |
-| `ErrTimestampOverflow` | 41 位逻辑时间已耗尽。停止使用当前布局，并规划与历史 ID 隔离的新空间 |
+发号器不写文件、不访问网络，也不在后台续期。**同一节点号在快速重启或系统时间回拨后可能产生重复 ID。** 重新使用节点号之前，请确保旧实例已停止，且新实例的相对时间严格大于旧实例最后发出的时间戳。无法确认时，应分配从未使用过的节点号。
 
 ## 从旧版升级
 
-1. 停止旧发号器。旧版可能漏记借用的毫秒，升级前应确认物理时间已超过该节点发出的最大逻辑时间，或切换到从未使用的节点号。不要混跑新旧写入进程。
-2. 保留原 ID 编码、十进制状态文件、纪元、位宽和标记。`UnixMilli(n)` 现在返回 Unix 毫秒数，原先的相对毫秒值改用 `Timestamp()` 获取。
-3. `Node.SetOptions` 已移除。用 `New(opts...)` 在构造时确定配置。原有 `NewOptions` 和 `WithOptions` 仍可用。
-4. 如需回退旧版，先停写并等待物理时钟超过已预留的时间上界。恢复过期的状态文件可能导致重号。
+1. 将 `id, err := n.Gen()` 改为 `id := n.Gen()`。包级 `snowflake.Gen()` 同样改为单返回值。需要详细错误时可使用 `n.Alloc(1)`。
+2. 移除 `storage/file` 导入和 `WithStorage` 配置。新版不再读取旧状态文件。迁移时先停止旧实例，保持纪元、位宽和标记不变。若旧版已预留未来时间段，应等相对时间超过原预留上界再复用该节点号。回退旧版时也要确认其状态没有落后于新实例已发放的 ID。
+3. ID 的位布局和编码保持不变。`UnixMilli(n)` 返回 Unix 毫秒数，`Timestamp()` 返回相对纪元的毫秒数。节点配置在 `New(opts...)` 时确定。
 
 ## 开发验证
 
@@ -180,4 +152,4 @@ go test -race ./...
 go test -bench=BenchmarkGen -benchmem .
 ```
 
-`-race` 需要支持竞态检测的平台和可用的 C 编译器。`BenchmarkGen` 测量未启用持久化时的单节点发号开销。
+`-race` 需要支持竞态检测的平台和可用的 C 编译器。`BenchmarkGen` 测量单节点发号开销。

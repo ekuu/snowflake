@@ -7,10 +7,9 @@ import (
 	"time"
 )
 
-// Options apply only to construction so derived masks and persisted state
+// Options apply only to construction so derived masks and sequence state
 // cannot be invalidated by reconfiguring a live Node.
 type config struct {
-	storage    Storage
 	epoch      time.Time
 	nodeBits   uint8
 	node       uint64
@@ -40,10 +39,6 @@ func (g optionGroup) apply(c *config) error {
 		}
 	}
 	return nil
-}
-
-func WithStorage(storage Storage) Option {
-	return optionFunc(func(c *config) { c.storage = storage })
 }
 
 func WithEpoch(epoch time.Time) Option {
@@ -79,7 +74,6 @@ func (o *options) Append(opts ...Option) *options {
 	return o
 }
 
-func (o *options) Storage(s Storage) *options { return o.Append(WithStorage(s)) }
 func (o *options) Epoch(t time.Time) *options { return o.Append(WithEpoch(t)) }
 func (o *options) GlobalFlag(v bool) *options { return o.Append(WithGlobalFlag(v)) }
 func (o *options) Node(v uint64) *options     { return o.Append(WithNode(v)) }
@@ -98,7 +92,7 @@ func PrintOptions(packageName string) {
 		packageName += "."
 	}
 	fmt.Printf("opts := []%sOption{ \n", packageName)
-	for _, name := range []string{"WithStorage", "WithEpoch", "WithGlobalFlag", "WithNode", "WithNodeBits"} {
+	for _, name := range []string{"WithEpoch", "WithGlobalFlag", "WithNode", "WithNodeBits"} {
 		fmt.Printf("\t%s%s(),\n", packageName, name)
 	}
 	fmt.Println("}")

@@ -10,40 +10,30 @@ import (
 	"time"
 )
 
-const (
-	nodeIDEnv = "SNOWFLAKE_NODE_ID"
-	// Reserve ahead to amortize durable writes. An unused tail is skipped on restart.
-	reservationMillis int64 = 100
-)
+const nodeIDEnv = "SNOWFLAKE_NODE_ID"
+
+// InvalidID is reserved. A valid ID always has a non-zero sequence.
+const InvalidID ID = 0
 
 // ErrTimestampOverflow means the logical clock has exhausted the 41-bit timestamp.
 var ErrTimestampOverflow = errors.New("snowflake: timestamp exceeds 41 bits")
 
-// Storage belongs to one node. Get returns the inclusive upper bound of reserved
-// milliseconds since its epoch, or zero for new storage. Save must make that
-// bound durable before returning success. A failed write must not lower it.
-type Storage interface {
-	Get() (int64, error)
-	Save(int64) error
-}
-
-// Node is safe for concurrent generation. Do not copy a Node or reuse its
-// node number in another active generator with the same layout and flag.
+// Node is an in-memory generator safe for concurrent use. Never copy a Node.
+// Each active generator must have its own node number within its namespace.
 type Node struct {
-	mu      sync.Mutex
 	layout  Layout
 	prefix  uint64
 	stepMax uint64
-	storage Storage
-	initErr error // only used if the package default could not be initialized
+	start   time.Time
+	initErr error // only set on an invalid DefaultNode
 
-	time            int64
-	step            uint64
-	reservedThrough int64
+	mu         sync.Mutex
+	lastMillis int64
+	step       uint64
 }
 
-// New validates all options before reading storage. WithNode takes precedence
-// over SNOWFLAKE_NODE_ID, including when the explicit node number is zero.
+// New validates the configuration once. WithNode takes precedence over
+// SNOWFLAKE_NODE_ID, including when the explicit node number is zero.
 func New(opts ...Option) (*Node, error) {
 	var c config
 	if err := optionGroup(opts).apply(&c); err != nil {
@@ -64,36 +54,24 @@ func New(opts ...Option) (*Node, error) {
 	if limit := calcMax(layout.nodeBits); c.node > limit {
 		return nil, fmt.Errorf("snowflake: node %d exceeds maximum %d", c.node, limit)
 	}
-	elapsed := time.Since(layout.epoch)
+	// Anchor the epoch to the process's monotonic clock. A subsequent wall
+	// clock adjustment cannot move this node's sequence backwards.
+	now := time.Now()
+	elapsed := now.Sub(layout.epoch)
 	if elapsed < 0 {
 		return nil, errors.New("snowflake: epoch is in the future")
 	}
 	if elapsed.Milliseconds() > maxTimestamp {
 		return nil, ErrTimestampOverflow
 	}
-
 	n := &Node{
 		layout:  layout,
 		prefix:  c.node << layout.stepBits,
 		stepMax: calcMax(layout.stepBits),
-		storage: c.storage,
+		start:   now.Add(-elapsed),
 	}
 	if c.globalFlag {
 		n.prefix |= 1 << globalFlagShift
-	}
-	if n.storage != nil {
-		last, err := n.storage.Get()
-		if err != nil {
-			return nil, fmt.Errorf("snowflake: read time reservation: %w", err)
-		}
-		if last < 0 {
-			return nil, fmt.Errorf("snowflake: negative stored time %d", last)
-		}
-		if last >= maxTimestamp {
-			return nil, ErrTimestampOverflow
-		}
-		// The old sequence is unknown, so never resume within the last reservation.
-		n.time, n.reservedThrough = last+1, last
 	}
 	return n, nil
 }
@@ -111,13 +89,32 @@ func (n *Node) Layout() Layout  { return n.layout }
 func (n *Node) NodeBits() uint8 { return n.layout.nodeBits }
 func (n *Node) StepBits() uint8 { return n.layout.stepBits }
 
-func (n *Node) Gen() (ID, error) { return n.Alloc(1) }
-func (n *Node) MustGen() ID      { return n.MustAlloc(1) }
+// Gen returns the next ID, waiting for a new millisecond if needed.
+// It returns InvalidID for an uninitialized node or an exhausted timestamp.
+func (n *Node) Gen() ID {
+	if n == nil || n.stepMax == 0 {
+		return InvalidID
+	}
+	return n.next(1)
+}
 
-// Alloc reserves count consecutive IDs in one logical millisecond and returns
+// MustGen preserves the previous panic-on-failure contract.
+func (n *Node) MustGen() ID { return n.MustAlloc(1) }
+
+// Alloc reserves count consecutive IDs in one millisecond and returns
 // the last ID (inclusive). Use AllocRange to obtain both endpoints.
 func (n *Node) Alloc(count uint64) (ID, error) {
-	return n.allocAt(count, time.Since(n.layout.epoch).Milliseconds())
+	if n.initErr != nil {
+		return InvalidID, n.initErr
+	}
+	if count == 0 || count > n.stepMax {
+		return InvalidID, fmt.Errorf("snowflake: allocation size must be between 1 and %d, got %d", n.stepMax, count)
+	}
+	id := n.next(count)
+	if id == InvalidID {
+		return InvalidID, ErrTimestampOverflow
+	}
+	return id, nil
 }
 
 func (n *Node) MustAlloc(count uint64) ID {
@@ -139,41 +136,42 @@ func (n *Node) AllocRange(count uint64) (Range, error) {
 	return Range{Start: end - ID(count-1), End: end}, nil
 }
 
-func (n *Node) allocAt(count uint64, now int64) (ID, error) {
-	if n.initErr != nil {
-		return 0, n.initErr
-	}
-	if count == 0 || count > n.stepMax {
-		return 0, fmt.Errorf("snowflake: allocation size must be between 1 and %d, got %d", n.stepMax, count)
-	}
-
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	// Compute a candidate without touching committed state. During a rollback
-	// keep using the logical clock; a batch must never straddle two milliseconds.
-	timestamp, step := n.time, n.step
-	if now > timestamp {
-		timestamp, step = now, 0
-	} else if step+count > n.stepMax {
-		timestamp, step = timestamp+1, 0
-	}
-	if timestamp > maxTimestamp {
-		return 0, ErrTimestampOverflow
-	}
-	if n.storage != nil && timestamp > n.reservedThrough {
-		until := min(timestamp+reservationMillis-1, maxTimestamp)
-		if err := n.storage.Save(until); err != nil {
-			return 0, fmt.Errorf("snowflake: reserve logical time: %w", err)
+// next handles validated requests. Sleep outside the lock so smaller batches
+// can still use any remaining sequence numbers in the current millisecond.
+func (n *Node) next(count uint64) ID {
+	for {
+		n.mu.Lock()
+		id, wait := n.tryAlloc(count, time.Since(n.start))
+		n.mu.Unlock()
+		if wait == 0 {
+			return id
 		}
-		n.reservedThrough = until
+		time.Sleep(wait)
 	}
-	n.time, n.step = timestamp, step+count
-	return ID(uint64(timestamp)<<timeShift | n.prefix | n.step), nil
 }
 
-// DefaultNode is configured from the environment at package initialization.
-// Invalid settings are reported when generating IDs instead of panicking on import.
+// tryAlloc runs under mu. A positive wait means retry, without reserving
+// future timestamps or consuming the unused part of this millisecond.
+func (n *Node) tryAlloc(count uint64, elapsed time.Duration) (ID, time.Duration) {
+	now := elapsed.Milliseconds()
+	if now > maxTimestamp {
+		return InvalidID, 0
+	}
+	if now > n.lastMillis {
+		n.lastMillis, n.step = now, 0
+	}
+	if n.step+count > n.stepMax {
+		if n.lastMillis == maxTimestamp {
+			return InvalidID, 0
+		}
+		return InvalidID, time.Duration(n.lastMillis+1)*time.Millisecond - elapsed
+	}
+	n.step += count
+	return ID(uint64(n.lastMillis)<<timeShift | n.prefix | n.step), 0
+}
+
+// DefaultNode is configured once at package initialization. If the environment
+// is invalid, Gen returns InvalidID and Alloc returns the configuration error.
 var DefaultNode = newDefaultNode()
 
 func newDefaultNode() *Node {
@@ -185,7 +183,7 @@ func newDefaultNode() *Node {
 	return n
 }
 
-func Gen() (ID, error)                       { return DefaultNode.Gen() }
+func Gen() ID                                { return DefaultNode.Gen() }
 func MustGen() ID                            { return DefaultNode.MustGen() }
 func Alloc(step uint64) (ID, error)          { return DefaultNode.Alloc(step) }
 func MustAlloc(step uint64) ID               { return DefaultNode.MustAlloc(step) }
